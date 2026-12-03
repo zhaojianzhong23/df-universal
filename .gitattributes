@@ -1,0 +1,11 @@
+# 统一行尾：脚本和 workflow 必须 LF，否则 GitHub Actions 的 bash 会报 $'\r'
+* text=auto eol=lf
+*.sh   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+
+# 内核模块/二进制不许做行尾转换
+*.ko  -text
+*.so  -text
+*.apk -text
+*.jks -text
