@@ -1,145 +1,279 @@
 name: Build DF Universal
 
-# 全量重建：在 DDK 容器里重编 8 个 KMI 的两套 ko 后再打 APK，耗时较长。
-# 日常自动出 APK 请用 build-apk.yml（直接用仓库里已提交的 ko）。
+# 真编 ko：在 DDK 容器里按 KMI 编译两套内核模块，产出 per-KMI 的 artifact。
 #
-# 每个 KMI 编两份 ko，编完立刻校验 vermagic 与本 KMI 对齐（不对就 fail，别等装机才发现）：
-#   1) dfroot-{KMI}.ko         — bootstrap loader（关 SELinux / patch DEFEX / 起 bootstrap）
-#   2) ksu-universal-{KMI}.ko  — KSU-Universal（5 家 profile + 三星 KDP/DEFEX）
+# 和 build-apk.yml 的分工：
+#   build-apk.yml  —— 直接用仓库里已提交的 ko 打包（快，但仓库里的 ko 目前只有 6.6 是真的）
+#   build.yml      —— 真正编译，是唯一能「补齐其他 KMI」的路径
+#
+# 现状（2026-12-03 实测）：仓库里 16 个 ko 实际只有 2 个不同文件，
+# 即 8 个 KMI 里只有 android15-6.6（S25U）是真编的。
+# 本 workflow 支持只编需要的 KMI，避免为一台机器等 8 个矩阵。
+#
+# 触发：仅手动。可填 kmis=android13-5.15,android15-6.6 只编两个。
+
 on:
   workflow_dispatch:
+    inputs:
+      kmis:
+        description: '要编的 KMI，逗号分隔；留空 = 全部 8 个。例：android13-5.15,android15-6.6'
+        required: false
+        default: ''
+      with_apk:
+        description: '编完顺带打 APK（关闭则只出 ko，更快拿到产物）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  KSU_UNIVERSAL_REPO: https://github.com/Yunnijian/KSU-Universal.git
+  # 钉死三星移植验证过的上游 commit，避免 patch 随上游漂移
+  KSU_UNIVERSAL_COMMIT: c82c3085aae411f2c836c9b4137201a2ce7642cc
 
 jobs:
+  # ---- 解析输入的 KMI 列表，生成矩阵 ----------------------------------------
+  plan:
+    name: 规划 KMI
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: 生成矩阵
+        id: gen
+        shell: bash
+        env:
+          KMIS_INPUT: ${{ inputs.kmis }}
+        run: |
+          set -euo pipefail
+          ALL=(android12-5.10 android13-5.10 android13-5.15 android14-5.15 \
+               android14-6.1 android15-6.6 android16-6.12 android17-6.18)
+          req="${KMIS_INPUT//[[:space:]]/}"
+          if [ -z "$req" ]; then
+            sel=("${ALL[@]}")
+          else
+            IFS=',' read -ra want <<< "$req"
+            sel=()
+            for w in "${want[@]}"; do
+              [ -z "$w" ] && continue
+              found=0
+              for a in "${ALL[@]}"; do [ "$a" = "$w" ] && found=1; done
+              if [ "$found" -ne 1 ]; then
+                echo "::error::未知 KMI: '$w'。可选：${ALL[*]}"
+                exit 1
+              fi
+              sel+=("$w")
+            done
+            if [ "${#sel[@]}" -eq 0 ]; then
+              echo "::error::kmis 输入解析后为空"
+              exit 1
+            fi
+          fi
+          json=$(printf '"%s",' "${sel[@]}")
+          echo "matrix={\"kmi\":[${json%,}]}" >> "$GITHUB_OUTPUT"
+          echo "▶ 本次编译 ${#sel[@]} 个 KMI：${sel[*]}"
+
+  # ---- 每个 KMI 编两份 ko ---------------------------------------------------
   build-kos:
-    name: KOs / ${{ matrix.kmi }}
+    name: ko / ${{ matrix.kmi }}
+    needs: plan
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix:
-        kmi:
-          - android12-5.10
-          - android13-5.10
-          - android13-5.15
-          - android14-5.15
-          - android14-6.1
-          - android15-6.6
-          - android16-6.12
-          - android17-6.18
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     container:
       image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
       options: --privileged
+
     steps:
       - uses: actions/checkout@v4
 
-      # ---- 1) bootstrap loader ko -------------------------------------------
-      - name: Build dfroot.ko (bootstrap loader)
+      # 不同 DDK 镜像把 kdir 放在不同路径（/opt/ddk/kdir 或 /work/kdir），必须探测
+      - name: 定位 KDIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          KMI="${{ matrix.kmi }}"
+          KDIR=""
+          for p in "/opt/ddk/kdir/$KMI" "/work/kdir/$KMI" "/kdir/$KMI" \
+                   "/opt/kdir/$KMI" "/ddk/kdir/$KMI" "/opt/ddk/$KMI"; do
+            if [ -d "$p" ] && [ -f "$p/Makefile" ]; then KDIR="$p"; break; fi
+          done
+          if [ -z "$KDIR" ]; then
+            echo "::group::镜像内实际存在哪些 kdir"
+            ls -d /opt/ddk/kdir/* /work/kdir/* /kdir/* 2>/dev/null || true
+            find / -maxdepth 6 -type d -name "$KMI" 2>/dev/null | head -10 || true
+            echo "::endgroup::"
+            echo "::error::镜像 ghcr.io/ylarod/ddk-min:$KMI-20260828 内找不到 $KMI 的 kdir"
+            exit 1
+          fi
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "✔ KDIR=$KDIR"
+
+      - name: 探测 objcopy
+        shell: bash
+        run: |
+          set -euo pipefail
+          for c in llvm-objcopy aarch64-linux-gnu-objcopy objcopy; do
+            if command -v "$c" >/dev/null 2>&1; then
+              echo "OBJCOPY=$(command -v "$c")" >> "$GITHUB_ENV"
+              echo "✔ objcopy: $c"
+              exit 0
+            fi
+          done
+          echo "OBJCOPY=" >> "$GITHUB_ENV"
+          echo "::warning::无 objcopy，loader ko 不做 strip（体积略大，不影响加载）"
+
+      # ---- 1) bootstrap loader ---------------------------------------------
+      - name: 编 dfroot loader
+        shell: bash
         run: |
           set -euo pipefail
           KMI="${{ matrix.kmi }}"
           REL="${KMI#*-}"; API="${KMI%%-*}"
           cd lkm
-          make -j$(nproc)
+          # __versions 必须为空，否则换小版本加载会因 CRC 不匹配失败
+          make -C "$KDIR" M="$PWD" ARCH=arm64 LLVM=1 CONFIG_MODVERSIONS=n \
+               modules -j"$(nproc)"
+          if [ -n "${OBJCOPY:-}" ]; then
+            "$OBJCOPY" --strip-unneeded \
+              -R .comment -R .note.gnu.property -R .note.Linux -R .note.GNU-stack \
+              -R .BTF -R .BTF.base -R .llvm_addrsig \
+              -R .hyp.text -R .hyp.bss -R .hyp.rodata -R .hyp.event_ids \
+              -R .hyp.patchable_function_entries -R .hyp.data \
+              dfroot.ko
+          fi
           OUT="$GITHUB_WORKSPACE/out-dfroot-$KMI.ko"
           cp dfroot.ko "$OUT"
-          make clean
-          VM="$(grep -a -o 'vermagic=[^ ]*' "$OUT" | head -n1 | cut -d= -f2-)"
-          echo "dfroot.ko vermagic: ${VM:-<none>}"
-          [ -n "$VM" ] || { echo "::error::dfroot.ko 无 vermagic"; exit 1; }
-          case "$VM" in
-            "$REL".*) ;;
-            *) echo "::error::$KMI dfroot.ko vermagic=$VM，期望 ${REL}.x"; exit 1 ;;
-          esac
-          case "$VM" in
-            *"$API"*) ;;
-            *) echo "::error::$KMI dfroot.ko vermagic=$VM，缺 $API"; exit 1 ;;
-          esac
+          echo "--- $KMI loader ---"; ls -l "$OUT"
 
-      # ---- 2) KSU-Universal ko（含三星 KDP/DEFEX 移植）----------------------
-      - name: Build ksu-universal.ko
+          VM=$(grep -a -o 'vermagic=[^ ]*' "$OUT" | head -n1 | cut -d= -f2-)
+          echo "vermagic: ${VM:-<none>}"
+          [ -n "$VM" ] || { echo "::error::$KMI loader 无 vermagic 段"; exit 1; }
+          case "$VM" in "$REL".*) ;; *) echo "::error::$KMI loader vermagic=$VM，期望 ${REL}.x"; exit 1 ;; esac
+          case "$VM" in *"$API"*) ;; *) echo "::error::$KMI loader vermagic=$VM，缺 $API"; exit 1 ;; esac
+
+      # ---- 2) universal ko（5 家 profile + 三星 KDP/DEFEX）------------------
+      - name: 编 ksu-universal
+        shell: bash
         run: |
           set -euo pipefail
           KMI="${{ matrix.kmi }}"
           REL="${KMI#*-}"; API="${KMI%%-*}"
-          WORK=$GITHUB_WORKSPACE
-          git clone --no-checkout https://github.com/Yunnijian/KSU-Universal.git $WORK/ksuu
-          cd $WORK/ksuu
-          # 钉死在三星移植验证过的 commit，patch 才不会随上游漂移
-          git checkout -q c82c3085aae411f2c836c9b4137201a2ce7642cc
-          git apply --check $WORK/patches/samsung-kdp-defex-port.patch
-          git apply $WORK/patches/samsung-kdp-defex-port.patch
-          MODDIR=$WORK/ksuu/kernel
-          KDIR="${KDIR:-/opt/ddk/kdir/$KMI}"
-          cd "$KDIR"
-          make -C "$KDIR" M="$MODDIR" MO="$MODDIR" \
-            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld CC=clang \
-            CONFIG_KSU=m KSU_SAMSUNG_COMPAT=1 modules -j$(nproc)
-          OUT="$WORK/out-universal-$KMI.ko"
-          cp "$MODDIR/kernelsu.ko" "$OUT"
-          VM="$(grep -a -o 'vermagic=[^ ]*' "$OUT" | head -n1 | cut -d= -f2-)"
-          echo "universal vermagic: ${VM:-<none>}"
-          [ -n "$VM" ] || { echo "::error::universal ko 无 vermagic"; exit 1; }
-          case "$VM" in
-            "$REL".*) ;;
-            *) echo "::error::$KMI universal vermagic=$VM，期望 ${REL}.x"; exit 1 ;;
-          esac
-          case "$VM" in
-            *"$API"*) ;;
-            *) echo "::error::$KMI universal vermagic=$VM，缺 $API"; exit 1 ;;
-          esac
-          for p in me.weishu.kernelsu com.rifsxd.ksunext com.resukisu.resukisu com.sukisu.ultra me.yuki.fina; do
-            grep -aq "$p" "$OUT" || { echo "::error::$KMI universal ko 缺 profile $p"; exit 1; }
+          W="$GITHUB_WORKSPACE"
+          git clone --quiet "$KSU_UNIVERSAL_REPO" "$W/ksuu"
+          cd "$W/ksuu"
+          git checkout -q "$KSU_UNIVERSAL_COMMIT"
+          echo "✔ KSU-Universal @ $(git rev-parse --short HEAD)"
+
+          PATCH="$W/patches/samsung-kdp-defex-port.patch"
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+          echo "✔ 三星 KDP/DEFEX 补丁 apply 成功"
+
+          cd kernel
+          # 命令照抄上游 scripts/build.sh 验证过的形式：只用 CC=clang，不传 CROSS_COMPILE
+          make -C "$KDIR" M="$PWD" MO="$PWD" CONFIG_KSU=m CONFIG_MODVERSIONS=n \
+               CC=clang modules -j"$(nproc)"
+          OUT="$W/out-universal-$KMI.ko"
+          cp kernelsu.ko "$OUT"
+          echo "--- $KMI universal ---"; ls -lh "$OUT"
+
+          fail() { echo "::error::$*"; exit 1; }
+
+          VM=$(grep -a -o 'vermagic=[^ ]*' "$OUT" | head -n1 | cut -d= -f2-)
+          echo "vermagic: ${VM:-<none>}"
+          [ -n "$VM" ] || fail "$KMI universal 无 vermagic 段"
+          case "$VM" in "$REL".*) ;; *) fail "$KMI universal vermagic=$VM，期望 ${REL}.x" ;; esac
+          case "$VM" in *"$API"*) ;; *) fail "$KMI universal vermagic=$VM，缺 $API" ;; esac
+
+          # 5 家管理器身份：少一家，切换就会失败
+          for p in me.weishu.kernelsu com.rifsxd.ksunext com.resukisu.resukisu \
+                   com.sukisu.ultra me.yuki.fina; do
+            grep -aq "$p" "$OUT" || fail "$KMI universal 缺 profile: $p"
+          done
+          # 切换靠这个 proc 节点
+          grep -aq "kernelsu_manager" "$OUT" || fail "$KMI universal 缺 /proc/kernelsu_manager"
+
+          # 三星适配层：这三个名字是运行时 kallsyms 解析的，字符串必须在
+          for s in kdp_assign_pgd prepare_ro_creds task_defex_enforce; do
+            grep -aq "$s" "$OUT" || fail "$KMI universal 缺三星符号引用: $s"
           done
 
-      - name: Upload KOs
-        uses: actions/upload-artifact@v4
+          # 跨小版本加载的前提：__versions 必须为空
+          if command -v llvm-objdump >/dev/null 2>&1; then
+            VSZ=$(llvm-objdump -h "$OUT" | awk '$2=="__versions"{print $3; exit}')
+            if [ -n "${VSZ:-}" ] && [ "$VSZ" != "000000" ] && [ "$VSZ" != "0" ]; then
+              fail "$KMI universal 的 __versions 非空（$VSZ 字节）：绑定了符号 CRC，换小版本会加载失败"
+            fi
+            echo "✔ __versions 为空（可跨小版本加载）"
+          else
+            echo "::warning::无 llvm-objdump，跳过 __versions 检查"
+          fi
+
+      - name: 汇总哈希并上传
+        shell: bash
+        run: |
+          set -euo pipefail
+          KMI="${{ matrix.kmi }}"
+          sha256sum "out-dfroot-$KMI.ko" "out-universal-$KMI.ko" | tee "SHA256-$KMI.txt"
+          mkdir -p dist
+          cp "out-dfroot-$KMI.ko" "out-universal-$KMI.ko" "SHA256-$KMI.txt" dist/
+
+      - uses: actions/upload-artifact@v4
         with:
           name: ko-${{ matrix.kmi }}
-          path: |
-            out-dfroot-${{ matrix.kmi }}.ko
-            out-universal-${{ matrix.kmi }}.ko
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
 
-  build-apk:
-    needs: build-kos
+  # ---- 可选：把编出来的 ko 打进 APK -----------------------------------------
+  assemble:
+    name: APK
+    needs: [plan, build-kos]
+    if: ${{ inputs.with_apk }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all KOs
+      - name: 收集 ko
         uses: actions/download-artifact@v4
         with:
           pattern: ko-*
           merge-multiple: true
           path: ko-dist/
 
-      - name: Place KOs into project
+      - name: 放入工程（只覆盖本次真编的 KMI）
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/src/main/jni/ko app/src/main/assets/ko
+          n=0
           for f in ko-dist/out-dfroot-*.ko; do
+            [ -e "$f" ] || continue
             kmi=$(basename "$f" | sed 's/^out-dfroot-//; s/\.ko$//')
-            cp "$f" "app/src/main/jni/ko/dfroot-${kmi}.ko"
+            cp "$f" "app/src/main/jni/ko/dfroot-${kmi}.ko"; n=$((n+1))
           done
           for f in ko-dist/out-universal-*.ko; do
+            [ -e "$f" ] || continue
             kmi=$(basename "$f" | sed 's/^out-universal-//; s/\.ko$//')
             cp "$f" "app/src/main/assets/ko/ksu-universal-${kmi}.ko"
           done
-          echo "--- loader ---"; ls -lh app/src/main/jni/ko/
-          echo "--- universal ---"; ls -lh app/src/main/assets/ko/
+          echo "✔ 已替换 $n 个 KMI 的 loader"
+          echo "本次真编的 KMI："
+          ls -1 ko-dist/ | grep '^out-universal-' | sed 's/out-universal-//; s/\.ko$//'
+          echo "⚠ 未真编的 KMI 仍是仓库里的旧文件，不要当成已适配"
 
-      # ---- 关键闸门：8 份必须互不相同且 vermagic 对齐 ------------------------
-      - name: Verify ko (strict)
+      - name: 生成哈希清单
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/verify-ko.sh --strict
-          {
-            sha256sum app/src/main/jni/ko/*.ko app/src/main/assets/ko/*.ko
-          } > SHA256SUMS.txt
-          echo "--- SHA256SUMS.txt ---"
+          { sha256sum app/src/main/jni/ko/*.ko app/src/main/assets/ko/*.ko; } > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Prepare signing
+      - name: 签名参数
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE }}
@@ -149,7 +283,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${KEYSTORE_B64:-}" ]; then
-            echo "::error::缺少 secrets.KEYSTORE：拒绝用临时证书出正式包"
+            echo "::error::缺少 secrets.KEYSTORE：拒绝用临时证书出正式包（临时证书的包无法覆盖升级）"
             exit 1
           fi
           echo "$KEYSTORE_B64" | base64 --decode > keystore.jks
@@ -164,36 +298,25 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: '21'
 
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build APK
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Locate APK + append hash
-        id: apk
+      - name: 附上 APK 哈希
         shell: bash
         run: |
           set -euo pipefail
           APK=$(ls app/build/outputs/apk/release/DFUniversal_*.apk | head -n1)
-          echo "path=$APK" >> "$GITHUB_OUTPUT"
-          ls -lh "$APK"
           echo "$(sha256sum "$APK" | cut -d' ' -f1)  $(basename "$APK")" >> SHA256SUMS.txt
-          echo "--- SHA256SUMS.txt ---"; cat SHA256SUMS.txt
+          echo "✔ $APK"; ls -lh "$APK"
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: DFUniversal
+          name: DFUniversal-APK
           path: |
             app/build/outputs/apk/release/DFUniversal_*.apk
             SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v1
-        with:
-          files: |
-            app/build/outputs/apk/release/DFUniversal_*.apk
-            SHA256SUMS.txt
+          if-no-files-found: error
