@@ -174,9 +174,13 @@ jobs:
           echo "✔ 三星 KDP/DEFEX 补丁 apply 成功"
 
           cd kernel
-          # 命令照抄上游 scripts/build.sh 验证过的形式：只用 CC=clang，不传 CROSS_COMPILE
+          # CC=clang 照抄上游 scripts/build.sh；CROSS_COMPILE 不要传（会覆盖 clang）
+          # KSU_SAMSUNG_COMPAT=1 必须显式给：补丁 Kbuild 里默认 ?= 0，
+          # 不给的话 samsung_kdp.o / samsung_defex.o 虽然进了 obj-m，
+          # 但 -DCONFIG_KSU_SAMSUNG_KDP/RKP/DEFEX 都不定义，代码全被 #ifdef 摘掉，
+          # 编出来的 ko 里没有任何三星符号 → 在三星机上等于没适配。
           make -C "$KDIR" M="$PWD" MO="$PWD" CONFIG_KSU=m CONFIG_MODVERSIONS=n \
-               CC=clang modules -j"$(nproc)"
+               KSU_SAMSUNG_COMPAT=1 CC=clang modules -j"$(nproc)"
           OUT="$W/out-universal-$KMI.ko"
           cp kernelsu.ko "$OUT"
           echo "--- $KMI universal ---"; ls -lh "$OUT"
