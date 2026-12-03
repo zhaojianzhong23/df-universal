@@ -1,0 +1,652 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index c01a5eb..48dcf97 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -1,5 +1,8 @@
+ kernelsu-objs := core/init.o
+ 
++kernelsu-objs += compat/samsung_kdp.o
++kernelsu-objs += compat/samsung_defex.o
++
+ kernelsu-objs += feature/kernel_umount.o
+ kernelsu-objs += feature/baka_compat.o
+ kernelsu-objs += feature/fina_module_filter.o
+@@ -121,6 +124,16 @@ endif
+ # CONFIG_KPM is off — its set/get/io become no-ops.
+ kernelsu-objs += extension/kpm.o
+ 
++# Samsung KDP/DEFEX/RKP compatibility. Off by default so non-Samsung targets keep
++# the stock credential and syscall-table paths; build with KSU_SAMSUNG_COMPAT=1.
++KSU_SAMSUNG_COMPAT ?= 0
++ifneq ($(KSU_SAMSUNG_COMPAT),0)
++ccflags-y += -DCONFIG_KSU_SAMSUNG_KDP=1
++ccflags-y += -DCONFIG_KSU_SAMSUNG_RKP=1
++ccflags-y += -DCONFIG_KSU_SAMSUNG_DEFEX=1
++$(info -- Samsung KDP/DEFEX/RKP compatibility enabled)
++endif
++
+ ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
+ ccflags-y += -I$(objtree)/security/selinux -include $(srctree)/include/uapi/asm-generic/errno.h
+ 
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+index e84cffc..4f467a1 100644
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -36,6 +36,32 @@ config KPM
+     select KALLSYMS
+     select KALLSYMS_ALL
+ 
++config KSU_SAMSUNG_KDP
++	bool "Samsung KDP credential compatibility"
++	depends on KSU
++	default n
++	help
++	  Release credentials through kdp_usecount_dec_and_test() and install new
++	  credentials via prepare_ro_creds() plus kdp_assign_pgd(). Required on
++	  Samsung kernels where KDP protects cred refcounts and page tables.
++
++config KSU_SAMSUNG_RKP
++	bool "Samsung RKP syscall-table fallback"
++	depends on KSU
++	default n
++	help
++	  Samsung RKP rejects writes to unused syscall-table slots. When the
++	  dispatcher slot cannot be installed, fall back to kprobe-based sucompat
++	  and a setresuid kretprobe instead of disabling the whole hook manager.
++
++config KSU_SAMSUNG_DEFEX
++	bool "Samsung DEFEX compatibility"
++	depends on KSU
++	default n
++	help
++	  Keep DEFEX's per-task credential record in sync after a UID transition
++	  and allow the current KSU-domain task through task_defex_enforce().
++
+ config KSU_DISABLE_MANAGER
+ 	bool "Disable KernelSU manager integration"
+ 	depends on KSU
+diff --git a/kernel/compat/samsung_defex.c b/kernel/compat/samsung_defex.c
+new file mode 100644
+index 0000000..828cae8
+--- /dev/null
++++ b/kernel/compat/samsung_defex.c
+@@ -0,0 +1,124 @@
++#include <linux/cred.h>
++#include <linux/errno.h>
++#include <linux/kprobes.h>
++#include <linux/moduleparam.h>
++#include <linux/sched.h>
++
++#include "compat/samsung_defex.h"
++#include "infra/symbol_resolver.h"
++#include "klog.h"
++#include "selinux/selinux.h"
++
++#ifdef CONFIG_KSU_SAMSUNG_DEFEX
++typedef void (*defex_get_task_creds_t)(struct task_struct *task, unsigned int *uid, unsigned int *fsuid,
++                                       unsigned int *egid, unsigned short *cred_flags);
++typedef int (*defex_set_task_creds_t)(struct task_struct *task, unsigned int uid, unsigned int fsuid, unsigned int egid,
++                                      unsigned short cred_flags);
++
++static defex_get_task_creds_t defex_get_task_creds;
++static defex_set_task_creds_t defex_set_task_creds;
++static bool defex_enforce_hooked;
++
++/*
++ * The bypass is for KernelSU's own root tasks - the ones carrying the KernelSU
++ * domain. A task can be genuinely uid 0 without that domain: adbd raised to root
++ * by the adb_root feature, or a manager whose root domain this kernel was not
++ * built against. That class gets the bypass here too, which is what a working
++ * Samsung temp root ships, and it stays a switch rather than the condition:
++ *
++ *     echo 0 > /sys/module/kernelsu/parameters/samsung_defex_broad_root
++ *
++ * turns it back into upstream's rule: uid 0 *and* the KernelSU domain.
++ */
++static bool samsung_defex_broad_root = true;
++module_param(samsung_defex_broad_root, bool, 0644);
++MODULE_PARM_DESC(samsung_defex_broad_root, "Bypass Samsung DEFEX for uid-0 tasks outside the KernelSU domain");
++
++static int ksu_samsung_defex_pre_handler(struct kprobe *probe, struct pt_regs *regs)
++{
++    struct task_struct *task = (struct task_struct *)regs->regs[0];
++
++    (void)probe;
++    if (task != current || current_uid().val != 0)
++        return 0;
++
++    if (is_ksu_domain()) {
++        regs->regs[0] = 0;
++    } else if (samsung_defex_broad_root) {
++        /* Says when the switch is doing something, so "the bypass is on" is a
++         * measurement instead of an assumption. */
++        regs->regs[0] = 0;
++        pr_info_ratelimited("Samsung DEFEX bypass: uid-0 task outside the KernelSU domain (pid %d, %s)\n",
++                            task_pid_nr(current), current->comm);
++    }
++
++    return 0;
++}
++
++static struct kprobe defex_enforce_kprobe = {
++    .symbol_name = "task_defex_enforce",
++    .pre_handler = ksu_samsung_defex_pre_handler,
++};
++#endif
++
++int ksu_samsung_defex_init(void)
++{
++#ifdef CONFIG_KSU_SAMSUNG_DEFEX
++    int ret;
++
++    defex_get_task_creds = (defex_get_task_creds_t)ksu_resolve_symbol_for_functable_hook("get_task_creds");
++    defex_set_task_creds = (defex_set_task_creds_t)ksu_resolve_symbol_for_functable_hook("set_task_creds");
++    if (!defex_get_task_creds || !defex_set_task_creds) {
++        pr_err("Samsung DEFEX credential functions unavailable\n");
++        return -ENOENT;
++    }
++
++    ret = register_kprobe(&defex_enforce_kprobe);
++    if (ret) {
++        pr_err("Samsung DEFEX enforce hook unavailable: %d\n", ret);
++        return ret;
++    }
++    defex_enforce_hooked = true;
++
++    pr_info("Samsung DEFEX credential synchronization and KSU-task bypass enabled\n");
++#endif
++    return 0;
++}
++
++void ksu_samsung_defex_exit(void)
++{
++#ifdef CONFIG_KSU_SAMSUNG_DEFEX
++    if (defex_enforce_hooked) {
++        unregister_kprobe(&defex_enforce_kprobe);
++        defex_enforce_hooked = false;
++    }
++#endif
++}
++
++void ksu_samsung_defex_sync_current(void)
++{
++#ifdef CONFIG_KSU_SAMSUNG_DEFEX
++    const struct cred *cred = current_cred();
++    unsigned int stored_uid;
++    unsigned int stored_fsuid;
++    unsigned int stored_egid;
++    unsigned short cred_flags;
++    int ret;
++
++    defex_get_task_creds(current, &stored_uid, &stored_fsuid, &stored_egid, &cred_flags);
++
++    if (__kuid_val(cred->euid) == 0 && __kuid_val(cred->fsuid) == 0 && __kgid_val(cred->egid) == 0) {
++        stored_uid = 1;
++        stored_fsuid = 1;
++        stored_egid = 1;
++    } else {
++        stored_uid = __kuid_val(cred->euid);
++        stored_fsuid = __kuid_val(cred->fsuid);
++        stored_egid = __kgid_val(cred->egid);
++    }
++
++    ret = defex_set_task_creds(current, stored_uid, stored_fsuid, stored_egid, cred_flags);
++    if (ret)
++        pr_err("Samsung DEFEX credential synchronization failed: %d\n", ret);
++#endif
++}
+\ No newline at end of file
+diff --git a/kernel/compat/samsung_defex.h b/kernel/compat/samsung_defex.h
+new file mode 100644
+index 0000000..1d1f568
+--- /dev/null
++++ b/kernel/compat/samsung_defex.h
+@@ -0,0 +1,8 @@
++#ifndef __KSU_SAMSUNG_DEFEX_H
++#define __KSU_SAMSUNG_DEFEX_H
++
++int ksu_samsung_defex_init(void);
++void ksu_samsung_defex_exit(void);
++void ksu_samsung_defex_sync_current(void);
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/compat/samsung_kdp.c b/kernel/compat/samsung_kdp.c
+new file mode 100644
+index 0000000..028b138
+--- /dev/null
++++ b/kernel/compat/samsung_kdp.c
+@@ -0,0 +1,226 @@
++#include <linux/completion.h>
++#include <linux/cred.h>
++#include <linux/errno.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/sched/user.h>
++#include <linux/user_namespace.h>
++#include <linux/version.h>
++#include <linux/workqueue.h>
++#include <linux/pid.h>
++
++#include "infra/symbol_resolver.h"
++#include "ksu_samsung_kdp.h"
++#include "klog.h"
++
++#ifdef CONFIG_KSU_SAMSUNG_KDP
++enum samsung_kdp_cred_command {
++    SAMSUNG_KDP_COPY_CREDS = 0,
++};
++
++typedef struct cred *(*prepare_ro_creds_t)(struct cred *cred, int command, u64 task);
++typedef void (*kdp_assign_pgd_t)(struct task_struct *task);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++typedef unsigned int (*kdp_usecount_sub_and_test_t)(int nr, struct cred *cred);
++#else
++typedef unsigned int (*kdp_usecount_dec_and_test_t)(struct cred *cred);
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
++typedef long (*inc_rlimit_ucounts_t)(struct ucounts *ucounts, enum rlimit_type type, long value);
++typedef bool (*dec_rlimit_ucounts_t)(struct ucounts *ucounts, enum rlimit_type type, long value);
++#else
++/* Samsung android13-5.15 keeps the pre-5.16 enum name */
++typedef long (*inc_rlimit_ucounts_t)(struct ucounts *ucounts, enum ucount_type type, long value);
++typedef bool (*dec_rlimit_ucounts_t)(struct ucounts *ucounts, enum ucount_type type, long value);
++#endif
++#endif
++
++struct samsung_kdp_commit_work {
++    struct work_struct work;
++    struct completion completion;
++    struct task_struct *target;
++    const struct cred *old_cred;
++    struct cred *rw_cred;
++    int result;
++};
++
++static prepare_ro_creds_t prepare_ro_creds_fn;
++static kdp_assign_pgd_t kdp_assign_pgd_fn;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++static kdp_usecount_sub_and_test_t kdp_usecount_sub_and_test_fn;
++#else
++static kdp_usecount_dec_and_test_t kdp_usecount_dec_and_test_fn;
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++static inc_rlimit_ucounts_t inc_rlimit_ucounts_fn;
++static dec_rlimit_ucounts_t dec_rlimit_ucounts_fn;
++#endif
++
++static void samsung_kdp_commit_worker(struct work_struct *work)
++{
++    struct samsung_kdp_commit_work *commit_work = container_of(work, struct samsung_kdp_commit_work, work);
++    struct task_struct *target = commit_work->target;
++    const struct cred *old_cred = commit_work->old_cred;
++    const struct cred *target_cred;
++    const struct cred *target_real_cred;
++    struct cred *ro_cred;
++    bool user_changed;
++
++    if (!uid_eq(current_euid(), GLOBAL_ROOT_UID)) {
++        commit_work->result = -EPERM;
++        goto out;
++    }
++
++    target_cred = rcu_access_pointer(target->cred);
++    target_real_cred = rcu_access_pointer(target->real_cred);
++    if (target_cred != old_cred || target_real_cred != old_cred) {
++        commit_work->result = -EBUSY;
++        goto out;
++    }
++
++    ro_cred = prepare_ro_creds_fn(commit_work->rw_cred, SAMSUNG_KDP_COPY_CREDS, (u64)target);
++    if (!ro_cred) {
++        commit_work->result = -EIO;
++        goto out;
++    }
++
++    user_changed = ro_cred->user != old_cred->user;
++    if (user_changed) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++        inc_rlimit_ucounts_fn(ro_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
++#else
++        atomic_inc(&ro_cred->user->processes);
++#endif
++    }
++
++    rcu_assign_pointer(target->real_cred, ro_cred);
++    rcu_assign_pointer(target->cred, ro_cred);
++    kdp_assign_pgd_fn(target);
++
++    if (user_changed) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++        dec_rlimit_ucounts_fn(old_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
++#else
++        atomic_dec(&old_cred->user->processes);
++#endif
++    }
++
++    abort_creds(commit_work->rw_cred);
++    commit_work->rw_cred = NULL;
++    ksu_put_cred(old_cred);
++    ksu_put_cred(old_cred);
++    commit_work->result = 0;
++
++    pr_info("Samsung KDP task-scoped credential install pid=%d uid=%u euid=%u\n", task_pid_nr(target),
++            __kuid_val(ro_cred->uid), __kuid_val(ro_cred->euid));
++out:
++    complete(&commit_work->completion);
++}
++#endif
++
++void ksu_samsung_kdp_put_cred(const struct cred *cred)
++{
++#ifdef CONFIG_KSU_SAMSUNG_KDP
++    struct cred *mutable_cred = (struct cred *)cred;
++
++    // The vendor helpers are optional: if this kernel does not export them the
++    // layer stays disabled and we must keep the stock refcount path working.
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++    if (!kdp_usecount_sub_and_test_fn) {
++#else
++    if (!kdp_usecount_dec_and_test_fn) {
++#endif
++        put_cred(cred);
++        return;
++    }
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++    if (mutable_cred && kdp_usecount_sub_and_test_fn(1, mutable_cred))
++#else
++    if (mutable_cred && kdp_usecount_dec_and_test_fn(mutable_cred))
++#endif
++        __put_cred(mutable_cred);
++#else
++    put_cred(cred);
++#endif
++}
++
++int ksu_samsung_kdp_init(void)
++{
++#ifdef CONFIG_KSU_SAMSUNG_KDP
++    prepare_ro_creds_fn = (prepare_ro_creds_t)ksu_resolve_symbol_for_functable_hook("prepare_ro_creds");
++    kdp_assign_pgd_fn = (kdp_assign_pgd_t)ksu_resolve_symbol_for_functable_hook("kdp_assign_pgd");
++    if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn) {
++        pr_err("Samsung KDP credential functions unavailable\n");
++        return -ENOENT;
++    }
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
++    kdp_usecount_sub_and_test_fn = (kdp_usecount_sub_and_test_t)ksu_resolve_symbol_for_functable_hook(
++        "kdp_usecount_sub_and_test");
++    if (!kdp_usecount_sub_and_test_fn) {
++        pr_err("Samsung KDP credential functions unavailable\n");
++        return -ENOENT;
++    }
++#else
++    kdp_usecount_dec_and_test_fn = (kdp_usecount_dec_and_test_t)ksu_resolve_symbol_for_functable_hook(
++        "kdp_usecount_dec_and_test");
++    if (!kdp_usecount_dec_and_test_fn) {
++        pr_err("Samsung KDP credential functions unavailable\n");
++        return -ENOENT;
++    }
++#endif
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
++    inc_rlimit_ucounts_fn = (inc_rlimit_ucounts_t)ksu_resolve_symbol_for_functable_hook("inc_rlimit_ucounts");
++    dec_rlimit_ucounts_fn = (dec_rlimit_ucounts_t)ksu_resolve_symbol_for_functable_hook("dec_rlimit_ucounts");
++    if (!inc_rlimit_ucounts_fn || !dec_rlimit_ucounts_fn) {
++        pr_err("Samsung KDP ucounts functions unavailable\n");
++        return -ENOENT;
++    }
++#endif
++
++    pr_info("Samsung KDP task-scoped credential and native PGD path enabled\n");
++#endif
++    return 0;
++}
++
++void ksu_samsung_kdp_exit(void)
++{
++}
++
++int ksu_samsung_kdp_commit_creds(struct cred *cred)
++{
++#ifdef CONFIG_KSU_SAMSUNG_KDP
++    struct samsung_kdp_commit_work commit_work;
++    bool queued;
++
++    if (!cred)
++        return -EINVAL;
++
++    // Not all Samsung kernels expose prepare_ro_creds()/kdp_assign_pgd().
++    // Without them there is nothing to translate, so use the stock path.
++    if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn)
++        return commit_creds(cred);
++
++    INIT_WORK(&commit_work.work, samsung_kdp_commit_worker);
++    init_completion(&commit_work.completion);
++    commit_work.target = current;
++    commit_work.old_cred = current_real_cred();
++    commit_work.rw_cred = cred;
++    commit_work.result = -EIO;
++
++    get_task_struct(commit_work.target);
++    queued = schedule_work(&commit_work.work);
++    if (!queued) {
++        put_task_struct(commit_work.target);
++        return -EBUSY;
++    }
++
++    wait_for_completion(&commit_work.completion);
++    put_task_struct(commit_work.target);
++    return commit_work.result;
++#else
++    return commit_creds(cred);
++#endif
++}
+\ No newline at end of file
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index 731d99f..507eb37 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -35,6 +35,8 @@
+ #include "feature/shell_su_adb_only.h"
+ #include "feature/module_blacklist.h"
+ #include "infra/symbol_resolver.h"
++#include "compat/samsung_defex.h"
++#include "ksu_samsung_kdp.h"
+ #include "preinit/preinit.h"
+ #include "extension/extension.h"
+ 
+@@ -145,22 +147,37 @@ int __init kernelsu_init(void)
+         pr_alert("shell is allowed at init!");
+     }
+ 
++    // The Samsung compatibility layer resolves kernel symbols, so the resolver
++    // has to be live before either it or prepare_creds() runs.
++    pr_info("initializing symbol resolver\n");
++    ksu_init_symbol_resolver();
++
++#ifdef CONFIG_KSU_SAMSUNG_KDP
++    pr_info("Samsung KDP credential reference handling enabled\n");
++#endif
++    ret = ksu_samsung_kdp_init();
++    if (ret)
++        pr_warn("Samsung KDP compatibility unavailable (%d), keeping stock cred path\n", ret);
++
+     ksu_cred = prepare_creds();
+     if (!ksu_cred) {
+         pr_err("prepare cred failed!\n");
++        ksu_samsung_kdp_exit();
+         return -ENOSYS;
+     }
+ 
+-    pr_info("initializing symbol resolver\n");
+-    ksu_init_symbol_resolver();
+-
+     ret = ksu_selinux_inode_init();
+     if (ret) {
+-        put_cred(ksu_cred);
++        ksu_put_cred(ksu_cred);
+         ksu_cred = NULL;
++        ksu_samsung_kdp_exit();
+         return ret;
+     }
+ 
++    ret = ksu_samsung_defex_init();
++    if (ret)
++        pr_warn("Samsung DEFEX compatibility unavailable (%d), continuing without it\n", ret);
++
+     if (spoof_release || spoof_version) {
+         ksu_spoof_version(spoof_release, spoof_version);
+     }
+@@ -281,7 +298,9 @@ void __exit kernelsu_exit(void)
+     ksu_module_blacklist_exit();
+     ksu_extension_exit();
+ 
+-    put_cred(ksu_cred);
++    ksu_samsung_defex_exit();
++    ksu_put_cred(ksu_cred);
++    ksu_samsung_kdp_exit();
+ }
+ 
+ #if NEED_OWN_STACKPROTECTOR
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index 2a41b80..01a73ae 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -486,7 +486,6 @@ static int selinux_hide_feature_set(u64 value)
+     int ret = 0;
+     pr_info("selinux_hide: set to %d\n", enable);
+     mutex_lock(&selinux_hide_mutex);
+-    ksu_selinux_hide_enabled = enable;
+     if (enable) {
+         if (!ksu_selinux_hide_running) {
+             ret = ksu_selinux_hide_enable();
+@@ -500,6 +499,10 @@ static int selinux_hide_feature_set(u64 value)
+             ksu_selinux_hide_running = false;
+         }
+     }
++    // Only report the feature as enabled once the enable path actually
++    // succeeded; setting the flag on the requested value would leave it
++    // "enabled" while nothing is hidden.
++    ksu_selinux_hide_enabled = ksu_selinux_hide_running;
+     mutex_unlock(&selinux_hide_mutex);
+     return ret;
+ }
+diff --git a/kernel/hook/tp_marker.c b/kernel/hook/tp_marker.c
+index 61935e3..d3df829 100644
+--- a/kernel/hook/tp_marker.c
++++ b/kernel/hook/tp_marker.c
+@@ -8,6 +8,7 @@
+ 
+ #include "policy/allowlist.h"
+ #include "selinux/selinux.h"
++#include "ksu_samsung_kdp.h"
+ 
+ // Tracepoint registration count management
+ // == 1: just us
+@@ -95,7 +96,7 @@ void ksu_mark_running_process_locked(void)
+         } else {
+             ksu_clear_task_tracepoint_flag(t);
+         }
+-        put_cred(cred);
++        ksu_put_cred(cred);
+     }
+     read_unlock(&tasklist_lock);
+ }
+diff --git a/kernel/include/ksu_samsung_kdp.h b/kernel/include/ksu_samsung_kdp.h
+new file mode 100644
+index 0000000..86f3ffc
+--- /dev/null
++++ b/kernel/include/ksu_samsung_kdp.h
+@@ -0,0 +1,24 @@
++#ifndef __KSU_SAMSUNG_KDP_H
++#define __KSU_SAMSUNG_KDP_H
++
++#include <linux/cred.h>
++
++int ksu_samsung_kdp_init(void);
++void ksu_samsung_kdp_exit(void);
++int ksu_samsung_kdp_commit_creds(struct cred *cred);
++
++#ifdef CONFIG_KSU_SAMSUNG_KDP
++void ksu_samsung_kdp_put_cred(const struct cred *cred);
++
++static inline void ksu_put_cred(const struct cred *cred)
++{
++    ksu_samsung_kdp_put_cred(cred);
++}
++#else
++static inline void ksu_put_cred(const struct cred *cred)
++{
++    put_cred(cred);
++}
++#endif
++
++#endif
+\ No newline at end of file
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+index 5843175..63b4351 100644
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -21,6 +21,8 @@
+ #include "selinux/selinux.h"
+ #include "infra/su_mount_ns.h"
+ #include "hook/tp_marker.h"
++#include "compat/samsung_defex.h"
++#include "ksu_samsung_kdp.h"
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+ static struct group_info root_groups = { .usage = REFCOUNT_INIT(2) };
+@@ -215,7 +217,15 @@ int escape_with_root_profile(void)
+     setup_groups(profile, cred);
+     setup_selinux(profile->selinux_domain, cred);
+ 
+-    commit_creds(cred);
++    // On Samsung kernels cred refcounts live behind KDP, so the plain
++    // commit_creds() path faults. Install through the vendor routine and keep
++    // DEFEX's per-task record in step with the new identity.
++    ret = ksu_samsung_kdp_commit_creds(cred);
++    if (ret) {
++        pr_err("Samsung KDP credential install failed: %d\n", ret);
++        goto out_abort_creds;
++    }
++    ksu_samsung_defex_sync_current();
+ 
+     disable_seccomp();
+ 
+@@ -248,6 +258,7 @@ void escape_to_root_for_init(void)
+ 
+     setup_selinux(KERNEL_SU_CONTEXT, cred);
+     commit_creds(cred);
++    ksu_samsung_defex_sync_current();
+ }
+ 
+ void __init ksu_app_profile_init(void)
+diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
+index e5dcc4d..7a410d1 100644
+--- a/kernel/selinux/selinux.c
++++ b/kernel/selinux/selinux.c
+@@ -5,6 +5,8 @@
+ #include "linux/version.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
++#include "compat/samsung_defex.h"
++#include "ksu_samsung_kdp.h"
+ 
+ /*
+  * Cached SID values for frequently checked contexts.
+@@ -232,5 +234,12 @@ void escape_to_root_for_adb_root(void)
+         abort_creds(cred);
+         return;
+     }
+-    commit_creds(cred);
++    if (ksu_samsung_kdp_commit_creds(cred)) {
++        pr_err("Samsung KDP credential install failed for adb root\n");
++        abort_creds(cred);
++        return;
++    }
++    /* Every path that installs root creds has to tell DEFEX, or DEFEX keeps
++     * enforcing against the task it still believes is a root task. */
++    ksu_samsung_defex_sync_current();
+ }

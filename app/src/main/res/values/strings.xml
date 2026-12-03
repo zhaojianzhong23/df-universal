@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DF Universal</string>
+    <string name="subtitle">通用内核模块 · 请选择一个已安装的 UAPI 6 授权管理器</string>
+    <string name="select_su_manager">请选择 SU 管理器</string>
+    <string name="launch_root">启动提权</string>
+    <string name="output_hint">选择授权管理器后，点击「启动提权」开始。\n运行日志会显示在这里。</string>
+    <string name="settings">设置</string>
+
+    <string name="pref_boot_title">开机自启</string>
+    <string name="pref_boot_summary">设备开机时自动运行 DF Universal</string>
+    <string name="pref_soft_reboot_title">提权后自动软重启</string>
+    <string name="pref_soft_reboot_summary">手动启动和开机自启均生效</string>
+    <string name="pref_disable_modules_title">禁用 KSU 模块</string>
+    <string name="pref_disable_modules_summary">若某个模块导致设备崩溃，请打开此项。下次运行时将禁用所有模块。</string>
+
+    <string name="toast_success">DF Universal：提权成功</string>
+    <string name="toast_ksud_error">DF Universal：失败 - ksud 执行出错</string>
+    <string name="toast_check_log">DF Universal：失败 - 请查看 logcat 与 dmesg</string>
+    <string name="toast_patch_error">DF Universal：失败 - 文件修改失败</string>
+</resources>
