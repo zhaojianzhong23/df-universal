@@ -327,9 +327,15 @@ int main(void)
         ko_loaded = 1;
     }
 
-    /* 2) late-load: start the SU daemon borrowed from the selected manager. */
+    /* 2) late-load: start the SU daemon borrowed from the selected manager.
+     * Recent ksud (uapi 6) performs its magica-compatible property/module
+     * setup only when --post-magica is present; without it late-load returns
+     * before the daemon is fully initialized, so the manager handshake hangs
+     * on the splash screen. Match the manager's own usage string:
+     *   late-load --post-magica --package-name <pkg>
+     */
     int late_rc = run_ctx(NULL, (char *[]){ KSUD_STAGE, "late-load",
-        "--package-name", su_manager, NULL });
+        "--post-magica", "--package-name", su_manager, NULL });
 
     if (late_rc == 0 || ko_loaded) {
         touch("/dev/dfm6");
