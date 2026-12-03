@@ -1,18 +1,16 @@
 name: Build DF Universal APK
 
-# 轻量 APK 构建：直接使用仓库里已提交的 ko（jni/ko + assets/ko），
-# 不重编内核模块。需要重编 ko 时走 build.yml（DDK 矩阵）。
+# 轻量构建：直接用仓库里已提交的 ko（jni/ko + assets/ko），不重编内核模块。
+# 需要真编 ko 时走 build.yml（DDK 矩阵）。
 #
-# 触发：
-#   - push 到 master/main，或打 v* tag
-#   - PR 到 master/main（只出 debug 包做验证）
-#   - 手动 workflow_dispatch（可选 debug/release）
+# 安全闸门：
+#   1) scripts/verify-ko.sh 拦住「8 份 ko 其实是同一份」的占位包（sha256 必须两两不同）
+#      仓库里当前提交的 ko 就是这种情况：文件名不同，vermagic 全是 6.6.77-android15
+#   2) release 必须 --strict 通过，否则不出包
+#   3) release 必须配置 secrets.KEYSTORE，不再用临时证书出正式包
+#   4) 发布物附 SHA256SUMS.txt（含 APK），可离线核对
 #
-# 签名：
-#   - 配置了 secrets.KEYSTORE（base64 的 jks）→ 用它签 release
-#   - 没配置 → 自动生成临时 jks，保证 CI 一定能出包（仅 CI 内有效）
-#   - 打 tag 时自动创建 GitHub Release 并附带 APK
-
+# 触发策略：push / PR 只出 debug（冒烟）；release 只在打 tag 或手动 dispatch 时出。
 on:
   push:
     branches: [master, main]
@@ -22,11 +20,11 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: '构建类型'
+        description: '构建类型：release 需要 secrets.KEYSTORE 且 ko 校验通过'
         required: true
-        default: release
+        default: debug
         type: choice
-        options: [release, debug]
+        options: [debug, release]
 
 permissions:
   contents: write
@@ -44,35 +42,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ---- 校验 ko 齐全（避免误删后打出缺 ko 的包）--------------------------
-      - name: Verify embedded KOs
-        shell: bash
-        run: |
-          set -euo pipefail
-          KMI_LIST="android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12 android17-6.18"
-          for kmi in $KMI_LIST; do
-            test -s "app/src/main/jni/ko/dfroot-${kmi}.ko" || { echo "::error::缺少 dfroot-${kmi}.ko"; exit 1; }
-            test -s "app/src/main/assets/ko/ksu-universal-${kmi}.ko" || { echo "::error::缺少 ksu-universal-${kmi}.ko"; exit 1; }
-          done
-          echo "✔ 16 个 ko 齐全（8 引导 + 8 universal）"
-
       # ---- 决定构建类型 ------------------------------------------------------
       - name: Resolve build variant
         id: variant
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "name=Debug" >> "$GITHUB_OUTPUT"
-            echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.build_type }}" = "debug" ]; then
-            echo "name=Debug" >> "$GITHUB_OUTPUT"
-            echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            V=Release
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.build_type }}" = "release" ]; then
+            V=Release
           else
-            echo "name=Release" >> "$GITHUB_OUTPUT"
-            echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
+            V=Debug
+          fi
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+          echo "task=assemble$V" >> "$GITHUB_OUTPUT"
+          echo "→ $V"
+
+      # ---- ko 校验：release 严格，其他只报告 ---------------------------------
+      - name: Verify ko
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/verify-ko.sh
+          if [ "${{ steps.variant.outputs.name }}" = "Release" ]; then
+            bash scripts/verify-ko.sh --strict
+          else
+            bash scripts/verify-ko.sh || true
           fi
 
-      # ---- 签名准备（release 且非 PR）---------------------------------------
+      # ---- 签名：release 必须用正式证书 --------------------------------------
       - name: Prepare signing
         if: steps.variant.outputs.name == 'Release'
         shell: bash
@@ -83,28 +82,19 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > keystore.jks
-            SP=${KS_PASSWORD:-dfuniversal}
-            SA=${KS_ALIAS:-dfuniversal}
-            KP=${KEY_PASSWORD:-$SP}
-            echo "✔ 使用仓库 secrets 中的正式签名证书"
-          else
-            echo "⚠ 未配置 secrets.KEYSTORE，生成临时签名证书（仅 CI 内有效）"
-            keytool -genkeypair -keystore keystore.jks -storetype JKS \
-              -storepass dfuniversal -keypass dfuniversal \
-              -alias dfuniversal -keyalg RSA -keysize 2048 -validity 3650 \
-              -dname "CN=DF Universal CI" >/dev/null 2>&1
-            SP=dfuniversal; SA=dfuniversal; KP=dfuniversal
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::release 构建缺少 secrets.KEYSTORE：拒绝用临时证书出正式包（临时证书的包无法覆盖升级）"
+            exit 1
           fi
+          echo "$KEYSTORE_B64" | base64 --decode > keystore.jks
           {
             echo "KEYSTORE_FILE=../keystore.jks"
-            echo "KEYSTORE_PASSWORD=$SP"
-            echo "KEY_ALIAS=$SA"
-            echo "KEY_PASSWORD=$KP"
+            echo "KEYSTORE_PASSWORD=${KS_PASSWORD:?缺少 KEYSTORE_PASSWORD}"
+            echo "KEY_ALIAS=${KS_ALIAS:?缺少 KEY_ALIAS}"
+            echo "KEY_PASSWORD=${KEY_PASSWORD:-$KS_PASSWORD}"
           } > signing.properties
+          echo "✔ 使用 secrets.KEYSTORE 签名"
 
-      # ---- JDK + Gradle -------------------------------------------------------
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -114,14 +104,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # ---- 编 APK -------------------------------------------------------------
       - name: Assemble ${{ steps.variant.outputs.name }} APK
         shell: bash
-        run: |
-          set -euo pipefail
-          ./gradlew :app:${{ steps.variant.outputs.task }} --no-daemon --stacktrace
+        run: ./gradlew :app:${{ steps.variant.outputs.task }} --no-daemon --stacktrace
 
-      - name: Locate + verify APK
+      # ---- 产出哈希清单 ------------------------------------------------------
+      - name: Locate APK + SHA256SUMS
         id: apk
         shell: bash
         run: |
@@ -132,15 +120,22 @@ jobs:
           echo "path=$APK" >> "$GITHUB_OUTPUT"
           echo "✔ APK: $APK"
           ls -lh "$APK"
-          # native lib 内含 bootstrap，assets 内含 universal ko
-          unzip -l "$APK" | grep -E 'lib/arm64-v8a/lib(bootstrap|dfroot)\.so' | head || true
-          echo "universal ko 数量: $(unzip -l "$APK" | grep -c 'assets/ko/ksu-universal-' || true)"
+          echo "--- 内含 ---"
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/lib(bootstrap|dfroot)\.so|assets/ko/ksu-universal-' || true
+          {
+            sha256sum app/src/main/jni/ko/*.ko app/src/main/assets/ko/*.ko
+            echo "$(sha256sum "$APK" | cut -d' ' -f1)  $(basename "$APK")"
+          } > SHA256SUMS.txt
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
 
-      - name: Upload APK artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: DFUniversal-${{ steps.variant.outputs.name }}
-          path: ${{ steps.apk.outputs.path }}
+          path: |
+            ${{ steps.apk.outputs.path }}
+            SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 90
 
@@ -149,6 +144,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') && steps.variant.outputs.name == 'Release'
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ steps.apk.outputs.path }}
+          files: |
+            ${{ steps.apk.outputs.path }}
+            SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

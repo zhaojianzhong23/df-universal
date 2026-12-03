@@ -2,14 +2,12 @@ name: Build DF Universal
 
 # 全量重建：在 DDK 容器里重编 8 个 KMI 的两套 ko 后再打 APK，耗时较长。
 # 日常自动出 APK 请用 build-apk.yml（直接用仓库里已提交的 ko）。
+#
+# 每个 KMI 编两份 ko，编完立刻校验 vermagic 与本 KMI 对齐（不对就 fail，别等装机才发现）：
+#   1) dfroot-{KMI}.ko         — bootstrap loader（关 SELinux / patch DEFEX / 起 bootstrap）
+#   2) ksu-universal-{KMI}.ko  — KSU-Universal（5 家 profile + 三星 KDP/DEFEX）
 on:
   workflow_dispatch:
-
-# Every KMI needs TWO kernel modules:
-#   1) dfroot-{KMI}.ko         — bootstrap loader (SELinux/DEFEX bypass + UMH bootstrap)
-#   2) ksu-universal-{KMI}.ko  — KSU-Universal with 5 manager profiles + Samsung KDP/DEFEX
-# Both are compiled inside the matching DDK container (has kdir + clang for that KMI),
-# then embedded into the APK (loader via .incbin, universal via assets/ko).
 
 jobs:
   build-kos:
@@ -36,22 +34,36 @@ jobs:
       # ---- 1) bootstrap loader ko -------------------------------------------
       - name: Build dfroot.ko (bootstrap loader)
         run: |
-          set -e
+          set -euo pipefail
+          KMI="${{ matrix.kmi }}"
+          REL="${KMI#*-}"; API="${KMI%%-*}"
           cd lkm
           make -j$(nproc)
-          cp dfroot.ko $GITHUB_WORKSPACE/out-dfroot-${{ matrix.kmi }}.ko
+          OUT="$GITHUB_WORKSPACE/out-dfroot-$KMI.ko"
+          cp dfroot.ko "$OUT"
           make clean
+          VM="$(grep -a -o 'vermagic=[^ ]*' "$OUT" | head -n1 | cut -d= -f2-)"
+          echo "dfroot.ko vermagic: ${VM:-<none>}"
+          [ -n "$VM" ] || { echo "::error::dfroot.ko 无 vermagic"; exit 1; }
+          case "$VM" in
+            "$REL".*) ;;
+            *) echo "::error::$KMI dfroot.ko vermagic=$VM，期望 ${REL}.x"; exit 1 ;;
+          esac
+          case "$VM" in
+            *"$API"*) ;;
+            *) echo "::error::$KMI dfroot.ko vermagic=$VM，缺 $API"; exit 1 ;;
+          esac
 
-      # ---- 2) KSU-Universal ko (with Samsung KDP/DEFEX port) ----------------
+      # ---- 2) KSU-Universal ko（含三星 KDP/DEFEX 移植）----------------------
       - name: Build ksu-universal.ko
         run: |
           set -euo pipefail
           KMI="${{ matrix.kmi }}"
+          REL="${KMI#*-}"; API="${KMI%%-*}"
           WORK=$GITHUB_WORKSPACE
           git clone --no-checkout https://github.com/Yunnijian/KSU-Universal.git $WORK/ksuu
           cd $WORK/ksuu
-          # Pin to the commit the Samsung port was verified against, so the
-          # patch always applies cleanly regardless of upstream churn.
+          # 钉死在三星移植验证过的 commit，patch 才不会随上游漂移
           git checkout -q c82c3085aae411f2c836c9b4137201a2ce7642cc
           git apply --check $WORK/patches/samsung-kdp-defex-port.patch
           git apply $WORK/patches/samsung-kdp-defex-port.patch
@@ -61,8 +73,22 @@ jobs:
           make -C "$KDIR" M="$MODDIR" MO="$MODDIR" \
             ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LD=ld.lld CC=clang \
             CONFIG_KSU=m KSU_SAMSUNG_COMPAT=1 modules -j$(nproc)
-          cp "$MODDIR/kernelsu.ko" $WORK/out-universal-$KMI.ko
-          echo "vermagic: $(strings -a $WORK/out-universal-$KMI.ko | grep -m1 '^vermagic=')"
+          OUT="$WORK/out-universal-$KMI.ko"
+          cp "$MODDIR/kernelsu.ko" "$OUT"
+          VM="$(grep -a -o 'vermagic=[^ ]*' "$OUT" | head -n1 | cut -d= -f2-)"
+          echo "universal vermagic: ${VM:-<none>}"
+          [ -n "$VM" ] || { echo "::error::universal ko 无 vermagic"; exit 1; }
+          case "$VM" in
+            "$REL".*) ;;
+            *) echo "::error::$KMI universal vermagic=$VM，期望 ${REL}.x"; exit 1 ;;
+          esac
+          case "$VM" in
+            *"$API"*) ;;
+            *) echo "::error::$KMI universal vermagic=$VM，缺 $API"; exit 1 ;;
+          esac
+          for p in me.weishu.kernelsu com.rifsxd.ksunext com.resukisu.resukisu com.sukisu.ultra me.yuki.fina; do
+            grep -aq "$p" "$OUT" || { echo "::error::$KMI universal ko 缺 profile $p"; exit 1; }
+          done
 
       - name: Upload KOs
         uses: actions/upload-artifact@v4
@@ -98,10 +124,20 @@ jobs:
             kmi=$(basename "$f" | sed 's/^out-universal-//; s/\.ko$//')
             cp "$f" "app/src/main/assets/ko/ksu-universal-${kmi}.ko"
           done
-          echo "--- loader KOs ---"; ls -lh app/src/main/jni/ko/
-          echo "--- universal KOs ---"; ls -lh app/src/main/assets/ko/
-          test $(ls app/src/main/jni/ko/*.ko | wc -l) -eq 8
-          test $(ls app/src/main/assets/ko/*.ko | wc -l) -eq 8
+          echo "--- loader ---"; ls -lh app/src/main/jni/ko/
+          echo "--- universal ---"; ls -lh app/src/main/assets/ko/
+
+      # ---- 关键闸门：8 份必须互不相同且 vermagic 对齐 ------------------------
+      - name: Verify ko (strict)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/verify-ko.sh --strict
+          {
+            sha256sum app/src/main/jni/ko/*.ko app/src/main/assets/ko/*.ko
+          } > SHA256SUMS.txt
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
 
       - name: Prepare signing
         shell: bash
@@ -112,23 +148,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 --decode > keystore.jks
-            SP=${KS_PASSWORD:-dfuniversal}; SA=${KS_ALIAS:-dfuniversal}; KP=${KEY_PASSWORD:-$SP}
-            echo "✔ 使用仓库 secrets 中的正式签名证书"
-          else
-            echo "⚠ 未配置 secrets.KEYSTORE，生成临时签名证书（仅 CI 内有效）"
-            keytool -genkeypair -keystore keystore.jks -storetype JKS \
-              -storepass dfuniversal -keypass dfuniversal -alias dfuniversal \
-              -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=DF Universal CI" >/dev/null 2>&1
-            SP=dfuniversal; SA=dfuniversal; KP=dfuniversal
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::缺少 secrets.KEYSTORE：拒绝用临时证书出正式包"
+            exit 1
           fi
+          echo "$KEYSTORE_B64" | base64 --decode > keystore.jks
           {
             echo "KEYSTORE_FILE=../keystore.jks"
-            echo "KEYSTORE_PASSWORD=$SP"
-            echo "KEY_ALIAS=$SA"
-            echo "KEY_PASSWORD=$KP"
+            echo "KEYSTORE_PASSWORD=${KS_PASSWORD:?缺少 KEYSTORE_PASSWORD}"
+            echo "KEY_ALIAS=${KS_ALIAS:?缺少 KEY_ALIAS}"
+            echo "KEY_PASSWORD=${KEY_PASSWORD:-$KS_PASSWORD}"
           } > signing.properties
+          echo "✔ 使用 secrets.KEYSTORE 签名"
 
       - uses: actions/setup-java@v4
         with:
@@ -140,16 +171,29 @@ jobs:
       - name: Build APK
         run: ./gradlew :app:assembleRelease --no-daemon
 
+      - name: Locate APK + append hash
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/release/DFUniversal_*.apk | head -n1)
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK"
+          echo "$(sha256sum "$APK" | cut -d' ' -f1)  $(basename "$APK")" >> SHA256SUMS.txt
+          echo "--- SHA256SUMS.txt ---"; cat SHA256SUMS.txt
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: DFUniversal
           path: |
             app/build/outputs/apk/release/DFUniversal_*.apk
-            app/build/outputs/apk/debug/DFUniversal_*.apk
+            SHA256SUMS.txt
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v1
         with:
-          files: app/build/outputs/apk/release/DFUniversal_*.apk
+          files: |
+            app/build/outputs/apk/release/DFUniversal_*.apk
+            SHA256SUMS.txt
