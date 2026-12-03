@@ -206,13 +206,16 @@ jobs:
             grep -aq "$s" "$OUT" || fail "$KMI universal 缺三星符号引用: $s"
           done
 
-          # 跨小版本加载的前提：__versions 必须为空
+          # 跨小版本加载的前提：__versions 段大小必须为 0。
+          # llvm-objdump 输出的 size 是十六进制且位数不定（000000 / 00000000 都见过），
+          # 所以先去掉前导零再判断，不能写死位数。
           if command -v llvm-objdump >/dev/null 2>&1; then
             VSZ=$(llvm-objdump -h "$OUT" | awk '$2=="__versions"{print $3; exit}')
-            if [ -n "${VSZ:-}" ] && [ "$VSZ" != "000000" ] && [ "$VSZ" != "0" ]; then
-              fail "$KMI universal 的 __versions 非空（$VSZ 字节）：绑定了符号 CRC，换小版本会加载失败"
+            VSZ_NZ=$(printf '%s' "${VSZ:-}" | sed 's/^0*//')
+            if [ -n "$VSZ_NZ" ]; then
+              fail "$KMI universal 的 __versions 非空（0x$VSZ）：绑定了符号 CRC，换小版本会加载失败"
             fi
-            echo "✔ __versions 为空（可跨小版本加载）"
+            echo "✔ __versions 为空（0x${VSZ:-0}，可跨小版本加载）"
           else
             echo "::warning::无 llvm-objdump，跳过 __versions 检查"
           fi
